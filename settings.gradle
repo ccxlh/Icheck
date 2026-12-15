@@ -1,0 +1,20 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        google()
+        mavenCentral()
+        // Kadb 依赖 spake2-java（jitpack）
+        maven { url 'https://jitpack.io' }
+    }
+}
+
+rootProject.name = "Icheck"
+include ':app'

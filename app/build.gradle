@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+android {
+    namespace 'caileinet.check'
+    compileSdk 37
+
+    defaultConfig {
+        applicationId "caileinet.check"
+        minSdk 34
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    // Kadb 传递引入 BouncyCastle（bcpkix/bcutil/bcprov），
+    // 多个 jar 含同名 OSGI/MANIFEST 元数据，合并时排除避免冲突（与 PhoneAudioLink 一致）
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/versions/9/OSGI-INF/MANIFEST.MF',
+                'META-INF/versions/*/OSGI-INF/**',
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*'
+            ]
+        }
+    }
+}
+
+tasks.register('copyApkToDist', Copy) {
+    from layout.buildDirectory.dir("outputs/apk")
+    include "**/*.apk"
+    into rootProject.file("dist")
+}
+
+dependencies {
+    // 纯 Kotlin ADB 客户端（SPAKE2 配对 + TLS 连接 + shell），免装 Shizuku，与 PhoneAudioLink 同源
+    implementation 'com.flyfishxu:kadb:2.1.5'
+    // Kadb.pair 为 suspend，需协程 runBlocking 桥接
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+}
