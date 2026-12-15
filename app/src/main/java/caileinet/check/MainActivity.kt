@@ -22,8 +22,9 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * 单页界面（纯代码布局，读屏友好，与 PhoneAudioLink 风格一致）：
- * 状态 → 配对引导 → 勾选监控应用（多选）→ 开始/停止 → 导出日志 → 后台设置 → 说明。
+ * 单页界面（纯代码布局，读屏友好，与 PhoneAudioLink 风格一致）。
+ * 启动后按顺序自动检测并弹框引导：通知权限 → 忽略电池优化 → 应用列表（安装时自动授予，静默校验）
+ * → 无线调试配对（开发者选项与配对合并为一步引导）。同一会话内每步只自动弹一次，手动按钮可随时重查。
  */
 class MainActivity : Activity() {
 
@@ -33,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var actionButton: Button
     private val handler = Handler(Looper.getMainLooper())
     private var lastAnnounced: String? = null
+    // 本次启动已自动弹过的引导步骤，防止 onResume 反复弹窗
+    private val guideShown = mutableSetOf<String>()
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -68,15 +71,7 @@ class MainActivity : Activity() {
         adbStatusView = TextView(this).apply { textSize = 15f }
         root.addView(adbStatusView)
 
-        root.addView(button("打开开发者选项") {
-            try {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-            } catch (_: Exception) {
-                toast("无法打开开发者选项，请手动到系统设置里打开")
-            }
-        })
-
-        root.addView(button("配对无线调试") { startPairing() })
+        root.addView(button("开启无线调试并配对") { startWirelessSetup() })
 
         selectButton = button("选择监控应用") { chooseApps() }
         root.addView(selectButton)
@@ -92,18 +87,13 @@ class MainActivity : Activity() {
             textSize = 15f
             setPadding(0, 32, 0, 0)
             text = "使用说明：\n" +
-                "1. 首次使用：点「打开开发者选项」，打开「无线调试」开关，点「使用配对码配对设备」；" +
-                "再回到本应用点「配对无线调试」，下拉通知栏点「输入配对码」，输入读屏播报的 6 位码并发送（配对弹窗保持开着）。配对一次长期有效。\n" +
-                "2. 点「选择监控应用」勾选要监控的应用（可多选），点「开始监控」。\n" +
-                "3. 每 30 秒记录运行状态、内存、服务、CPU；每 5 分钟记录耗电；应用崩溃、被杀的原因与崩溃前日志自动保留。\n" +
-                "4. 数据保存在本机 Android/data/caileinet.check/files/monitor 下，滚动保留最近 48 小时，点「导出日志」可打包分享。全程不联网上传。\n" +
-                "5. 重启手机后无线调试开关会被系统关闭，到开发者选项重新打开即可，无需重新配对，监控自动恢复。\n" +
-                "6. 建议点「检查后台设置」把本应用加入电池优化白名单，防止监控被系统查杀。"
+                "1. 首次启动会依次弹出引导：通知权限、忽略电池优化、无线调试配对，按提示操作即可。\n" +
+                "2. 配对步骤：点「去开发者选项」→ 打开「无线调试」开关 → 点「使用配对码配对设备」→ 不要关闭配对对话框，直接下拉通知栏点「输入配对码」，输入读屏播报的 6 位码并发送。配对成功后自动回到本应用。配对一次长期有效。\n" +
+                "3. 点「选择监控应用」勾选要监控的应用（可多选），点「开始监控」。\n" +
+                "4. 每 30 秒记录运行状态、内存、服务、CPU；每 5 分钟记录耗电；应用崩溃、被杀的原因与崩溃前日志自动保留。\n" +
+                "5. 数据保存在本机 Android/data/caileinet.check/files/monitor 下，滚动保留最近 48 小时，点「导出日志」可打包分享。全程不联网上传。\n" +
+                "6. 重启手机后无线调试开关会被系统关闭，到开发者选项重新打开即可，无需重新配对，监控自动恢复。"
         })
-
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
-        }
     }
 
     private fun button(label: String, onClick: () -> Unit): Button =
@@ -115,6 +105,56 @@ class MainActivity : Activity() {
             lp.topMargin = 16
             layoutParams = lp
         }
+
+    /** 启动引导：按顺序找到第一个未满足且本次未弹过的项，弹框引导。 */
+    private fun runGuide() {
+        if (isFinishing || isDestroyed) return
+        // 1. 通知权限（配对码经通知栏输入，必须最先保证）
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (guideShown.add("notif")) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+            return
+        }
+        // 2. 忽略电池优化
+        if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
+            if (guideShown.add("battery")) {
+                AlertDialog.Builder(this)
+                    .setTitle("允许后台运行")
+                    .setMessage("监控需要常驻后台采集数据。请在接下来的系统弹窗中选择「允许」，让本应用忽略电池优化，防止被系统查杀。")
+                    .setPositiveButton("去允许") { _, _ -> requestBatteryWhitelist() }
+                    .setNegativeButton("暂不", null)
+                    .show()
+            }
+            return
+        }
+        // 3. 读取应用列表：QUERY_ALL_PACKAGES 为安装时自动授予的普通权限，无需弹窗，静默校验
+        if (packageManager.getInstalledApplications(0).isEmpty()) {
+            if (guideShown.add("apps")) {
+                AlertDialog.Builder(this)
+                    .setTitle("无法读取应用列表")
+                    .setMessage("本应用需要列出已安装应用供勾选监控。该权限安装时自动授予，当前读取为空，可能被系统限制，请到系统设置的应用详情里检查权限后重试。")
+                    .setPositiveButton("知道了", null)
+                    .show()
+            }
+            return
+        }
+        // 4. 无线调试：未配对 → 合并引导；已配对但开关关闭 → 引导打开开关
+        if (!WirelessAdb.isPaired(this)) {
+            if (guideShown.add("pair")) startWirelessSetup()
+            return
+        }
+        if (!WirelessAdb.isWirelessDebuggingOn(this)) {
+            if (guideShown.add("switch")) showSwitchDialog()
+            return
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // 权限弹窗结束后继续下一步引导
+        handler.postDelayed({ runGuide() }, 300)
+    }
 
     private fun refreshStatus() {
         val paired = WirelessAdb.isPaired(this)
@@ -131,26 +171,56 @@ class MainActivity : Activity() {
         selectButton.text = if (n > 0) "选择监控应用（已选 $n 个）" else "选择监控应用"
     }
 
-    private fun startPairing() {
-        if (!WirelessAdb.isWirelessDebuggingOn(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("先打开无线调试")
-                .setMessage("请先到开发者选项打开「无线调试」开关（需连接 WLAN），再回来点「配对无线调试」。")
-                .setPositiveButton("打开开发者选项") { _, _ ->
-                    try {
-                        startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-                    } catch (_: Exception) {
-                        toast("无法打开开发者选项，请手动打开")
-                    }
-                }
-                .setNegativeButton("取消", null)
-                .show()
+    /** 合并入口：开发者选项 + 无线调试 + 配对一步引导（自动引导与手动按钮共用）。 */
+    private fun startWirelessSetup() {
+        if (WirelessAdb.isPaired(this)) {
+            if (WirelessAdb.isWirelessDebuggingOn(this)) {
+                toast("已完成配对且无线调试已打开，可直接开始监控")
+            } else {
+                showSwitchDialog()
+            }
             return
         }
-        if (AdbPairingService.start(this)) {
-            toast("已发出配对通知：先在开发者选项点「使用配对码配对设备」，再下拉通知输入 6 位配对码")
-        } else {
-            toast("启动配对服务失败，请重试")
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            toast("配对码要在通知栏输入，请先允许通知权限")
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("开启无线调试并配对")
+            .setMessage(
+                "按以下步骤操作（只需一次）：\n" +
+                    "1. 点下方「去开发者选项」。若开发者选项未开启，先在「关于手机」里连点版本号 7 次。\n" +
+                    "2. 打开「无线调试」开关（需连接 WLAN）。\n" +
+                    "3. 点「使用配对码配对设备」，记住读屏播报的 6 位配对码。\n" +
+                    "4. 不要关闭配对对话框，直接下拉通知栏，点本应用通知里的「输入配对码」，输入 6 位码并发送。\n" +
+                    "配对成功后会自动回到本应用并提示「已配对成功」。"
+            )
+            .setPositiveButton("去开发者选项") { _, _ ->
+                if (AdbPairingService.start(this)) {
+                    openDeveloperOptions()
+                } else {
+                    toast("启动配对服务失败，请重试")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showSwitchDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("打开无线调试开关")
+            .setMessage("配对已完成，但无线调试开关当前是关闭的（重启手机后系统会自动关闭）。请到开发者选项打开「无线调试」，监控会自动连接，无需重新配对。")
+            .setPositiveButton("去开发者选项") { _, _ -> openDeveloperOptions() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun openDeveloperOptions() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        } catch (_: Exception) {
+            toast("无法打开开发者选项，请手动到系统设置里打开")
         }
     }
 
@@ -190,7 +260,7 @@ class MainActivity : Activity() {
         }
         if (!WirelessAdb.isPaired(this)) {
             toast("请先完成无线调试配对")
-            startPairing()
+            startWirelessSetup()
             return
         }
         if (Prefs.selectedPackages(this).isEmpty()) {
@@ -227,11 +297,14 @@ class MainActivity : Activity() {
     }
 
     private fun checkBackground() {
-        val pm = getSystemService(PowerManager::class.java)
-        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+        if (getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
             toast("本应用已在电池优化白名单中")
             return
         }
+        requestBatteryWhitelist()
+    }
+
+    private fun requestBatteryWhitelist() {
         try {
             startActivity(Intent(
                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -258,7 +331,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 配对成功自动返回后气泡提示
+        if (AdbPairingService.lastResult == "配对成功") {
+            AdbPairingService.lastResult = null
+            toast("已配对成功")
+        }
         handler.post(refreshTask)
+        handler.postDelayed({ runGuide() }, 300)
     }
 
     override fun onPause() {

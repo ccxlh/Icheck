@@ -94,15 +94,29 @@ class AdbPairingService : Service() {
                             // 先撤前台通知并停服务，再用独立 ID 发成功提示，避免被 stopSelf 一并移除
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
+                            // 主动回到应用界面（MainActivity 恢复时气泡提示「已配对成功」）。
+                            // 个别系统限制后台拉起界面（通知跳板限制），失败或静默被拦时用成功通知兜底，点击即回。
+                            val back = Intent(this, MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             try {
+                                startActivity(back)
+                            } catch (e: Exception) {
+                                Logger.w("AdbPair", "自动返回应用被系统拦截：${e.message}")
+                            }
+                            try {
+                                val content = PendingIntent.getActivity(
+                                    this, 3, Intent(this, MainActivity::class.java),
+                                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                                )
                                 getSystemService(NotificationManager::class.java).notify(
                                     SUCCESS_NOTIF,
                                     Notification.Builder(this, CHANNEL)
                                         .setContentTitle("应用监控 · 无线调试配对")
-                                        .setContentText("无线调试配对成功！返回应用勾选要监控的应用，点「开始监控」即可。")
+                                        .setContentText("无线调试配对成功！已自动返回应用；若未返回，点本通知回到应用。")
                                         .setSmallIcon(android.R.drawable.ic_menu_manage)
                                         .setOngoing(false)
                                         .setAutoCancel(true)
+                                        .setContentIntent(content)
                                         .build()
                                 )
                             } catch (_: Exception) {}
