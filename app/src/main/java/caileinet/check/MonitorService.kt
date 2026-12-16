@@ -57,6 +57,10 @@ class MonitorService : Service() {
     @Volatile private var kadb: Kadb? = null
     // pid → 目标包名，供 logcat 过滤线程使用
     @Volatile private var pidMap: Map<Int, String> = emptyMap()
+    // 崩溃进程 pid → 包名（含未选定应用，从 Process:/tombstone 行学习），用于崩溃堆栈按包名归档
+    private val crashPidMap = HashMap<Int, String>()
+    // 崩溃索引去重：同一进程同一崩溃只记一条
+    private val crashIndexed = HashSet<String>()
     @Volatile private var selected: List<String> = emptyList()
     private var worker: Thread? = null
     private var logcatThread: Thread? = null
@@ -301,10 +305,15 @@ class MonitorService : Service() {
         val pkg = pid?.let { pidMap[it] }
         if (pkg != null) {
             store.writeContext(pkg, line)
+            // 选定应用的崩溃同样进全局索引，便于与其他应用对比
+            if (line.contains("FATAL EXCEPTION") || line.contains("Fatal signal")) {
+                val key = "${pid ?: -1}|${line.take(80)}"
+                if (crashIndexed.size > 2000) crashIndexed.clear()
+                if (crashIndexed.add(key)) store.writeCrashIndex(pkg, pid, line.trim())
+            }
             return
         }
-        // tombstone 行带 >>> 包名 <<<；非目标进程只保留真正的崩溃证据：
-        // E/F 级 AndroidRuntime、libc Fatal signal、DEBUG tombstone、crash_dump（真机实测其他应用崩溃循环会刷爆日志）
+        // 非选定进程只保留真正的崩溃证据：E/F 级 AndroidRuntime、libc Fatal signal、DEBUG tombstone、crash_dump
         val m = Regex("([VDIWEF])/([^(:]+)\\(").find(line)
         val level = m?.groupValues?.get(1)
         val tag = m?.groupValues?.get(2)?.trim()
@@ -314,12 +323,32 @@ class MonitorService : Service() {
             tag == "DEBUG" || tag == "crash_dump32" || tag == "crash_dump64" -> true
             else -> false
         }
-        if (crashEvidence) {
-            val tombPkg = tombRe.find(line)?.groupValues?.get(1)
-            if (tombPkg != null && tombPkg in selected) {
-                store.writeContext(tombPkg, line)
-            } else {
-                store.writeContext("_system", line)
+        if (!crashEvidence) return
+        // 归属包名：已学习的崩溃 pid 映射 → Process: 行 → tombstone >>> 包名 <<<；都没有则归 _system
+        var crashPkg = pid?.let { crashPidMap[it] }
+        val procMatch = Regex("Process: (\\S+), PID: (\\d+)").find(line)
+        if (procMatch != null) {
+            val p = procMatch.groupValues[1].substringBefore(':')
+            val pd = procMatch.groupValues[2].toIntOrNull()
+            if (pd != null) {
+                crashPidMap[pd] = p
+                crashPkg = p
+            }
+        }
+        val tombPkg = tombRe.find(line)?.groupValues?.get(1)
+        if (tombPkg != null) {
+            crashPkg = tombPkg.substringBefore(':')
+            if (pid != null) crashPidMap[pid] = crashPkg!!
+        }
+        if (crashPidMap.size > 500) crashPidMap.clear()
+        val dest = crashPkg ?: "_system"
+        store.writeContext(dest, line)
+        // 崩溃索引：每个进程每类崩溃记一条，便于横向对比
+        if (line.contains("FATAL EXCEPTION") || line.contains("Fatal signal") || tombPkg != null) {
+            val key = "${pid ?: -1}|${line.take(80)}"
+            if (crashIndexed.size > 2000) crashIndexed.clear()
+            if (crashIndexed.add(key)) {
+                store.writeCrashIndex(dest, pid, line.trim())
             }
         }
     }

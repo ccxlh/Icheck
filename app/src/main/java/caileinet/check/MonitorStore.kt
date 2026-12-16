@@ -23,7 +23,9 @@ import java.util.zip.ZipOutputStream
  * - system-battery-*.csv      全部应用/系统 uid 耗电（含包名映射，每 5 分钟）
  * - system-memory-*.csv       全部进程 PSS（含包名，每 60 秒）；system-ram-*.csv 整机内存汇总
  * - raw/battery-*.txt         batterystats 全量原始 dump（每 5 分钟一份，全局共用）
- * - context-*.log             非目标进程的崩溃证据（仅 E/F 级 AndroidRuntime、Fatal signal、tombstone，单小时上限 2MB）
+ * - crashes-*.log             全部应用崩溃事件索引（含未选定应用，便于对比排查）
+ * - context-*.log             无法归属包名的崩溃证据（仅 E/F 级 AndroidRuntime、Fatal signal、tombstone，单小时上限 20MB）
+ * 未选定应用发生崩溃时，崩溃堆栈同样按包名归档到 monitor/<该包名>/context-*.log（仅崩溃证据，不含全量日志）。
  * 按小时分文件，统一滚动保留最近 48 小时。全程本地写入，无网络传输。
  */
 class MonitorStore(private val ctx: Context) {
@@ -39,7 +41,8 @@ class MonitorStore(private val ctx: Context) {
     private val ctxCapped = HashSet<String>()
 
     companion object {
-        const val SYSTEM_CTX_CAP = 2L * 1024 * 1024
+        // 崩溃证据上限放宽到 20MB/小时（用户要求便于对比排查）；目标应用全量日志 50MB/小时
+        const val SYSTEM_CTX_CAP = 20L * 1024 * 1024
         const val TARGET_CTX_CAP = 50L * 1024 * 1024
     }
 
@@ -191,7 +194,13 @@ class MonitorStore(private val ctx: Context) {
         }
     }
 
-    /** logcat 上下文：目标进程全量（上限 50MB/小时），_system 仅崩溃证据（上限 2MB/小时）。 */
+    /** 崩溃事件索引（全部应用，含未选定的）：每小时一份，便于横向对比排查。 */
+    fun writeCrashIndex(pkg: String, pid: Int?, summary: String) {
+        val ts = tsFmt.format(Date(System.currentTimeMillis()))
+        append(hourly("_system", "crashes", "log", System.currentTimeMillis()), "$ts $pkg pid=${pid ?: "?"} $summary\n")
+    }
+
+    /** logcat 上下文：选定应用全量（上限 50MB/小时）；其余应用仅崩溃证据，按包名归档（上限 50MB/小时），无包名的归 _system（上限 20MB/小时）。 */
     fun writeContext(pkg: String, line: String) {
         if (line.isBlank()) return
         val file = hourly(pkg, "context", "log", System.currentTimeMillis())
