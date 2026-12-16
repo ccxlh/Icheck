@@ -11,12 +11,19 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * 采集数据落盘：Android/data/caileinet.check/files/monitor/<目标包名>/
+ * 采集数据落盘：Android/data/caileinet.check/files/monitor/
+ * 目标应用目录 <目标包名>/：
  * - metrics-YYYYMMDD-HH.csv   运行状态/内存/CPU（每 30 秒）
  * - services-YYYYMMDD-HH.csv  服务快照；events-*.log 服务启停差分
- * - battery-YYYYMMDD-HH.csv   耗电增量指标；raw/battery-*.txt 原始 dump
+ * - battery-YYYYMMDD-HH.csv   耗电（含包名、估算 mAh、前后台分项、CPU、唤醒锁、相机等）
+ * - battery-process-*.csv     分进程 CPU；battery-alarm-*.csv 唤醒闹钟次数
  * - exits-YYYYMMDD-HH.log     应用退出事件（崩溃/ANR/查杀原因）
- * - context-YYYYMMDD-HH.log   目标进程 logcat 崩溃上下文
+ * - context-YYYYMMDD-HH.log   目标进程全量 logcat（单小时上限 50MB，防崩溃循环刷爆存储）
+ * 系统级目录 _system/：
+ * - system-battery-*.csv      全部应用/系统 uid 耗电（含包名映射，每 5 分钟）
+ * - system-memory-*.csv       全部进程 PSS（含包名，每 60 秒）；system-ram-*.csv 整机内存汇总
+ * - raw/battery-*.txt         batterystats 全量原始 dump（每 5 分钟一份，全局共用）
+ * - context-*.log             非目标进程的崩溃证据（仅 E/F 级 AndroidRuntime、Fatal signal、tombstone，单小时上限 2MB）
  * 按小时分文件，统一滚动保留最近 48 小时。全程本地写入，无网络传输。
  */
 class MonitorStore(private val ctx: Context) {
@@ -27,6 +34,14 @@ class MonitorStore(private val ctx: Context) {
     private val tsFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private val rawFmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
     private val lastServices = HashMap<String, Set<String>>()
+    // context 文件当前小时已写字节数（避免每行 stat），超限标记集合
+    private val ctxSizes = HashMap<String, Long>()
+    private val ctxCapped = HashSet<String>()
+
+    companion object {
+        const val SYSTEM_CTX_CAP = 2L * 1024 * 1024
+        const val TARGET_CTX_CAP = 50L * 1024 * 1024
+    }
 
     private fun pkgDir(pkg: String): File = File(base, pkg).apply { if (!exists()) mkdirs() }
 
@@ -106,17 +121,69 @@ class MonitorStore(private val ctx: Context) {
     fun writeBattery(pkg: String, now: Long, uid: Int?, b: Parsers.Battery) {
         csv(
             hourly(pkg, "battery", "csv", now),
-            "time,uid,estimated_mah,cpu_user_ms,cpu_sys_ms,wakelock_ms",
+            "time,package,uid,estimated_mah,fg_mah,bg_mah,fgs_mah,cpu_user_ms,cpu_sys_ms,wakelock_full_ms,wakelock_partial_ms,camera_ms,fg_time_ms,fgs_time_ms,total_running_ms",
             listOf(
-                tsFmt.format(Date(now)), uid?.toString() ?: "",
-                b.estimatedMah?.toString() ?: "", b.cpuUserMs?.toString() ?: "",
-                b.cpuSysMs?.toString() ?: "", b.wakelockMs?.toString() ?: "",
+                tsFmt.format(Date(now)), pkg, uid?.toString() ?: "",
+                b.estimatedMah?.toString() ?: "", b.fgMah?.toString() ?: "", b.bgMah?.toString() ?: "", b.fgsMah?.toString() ?: "",
+                b.cpuUserMs?.toString() ?: "", b.cpuSysMs?.toString() ?: "",
+                b.wakeFullMs?.toString() ?: "", b.wakePartialMs?.toString() ?: "",
+                b.cameraMs?.toString() ?: "", b.fgTimeMs?.toString() ?: "", b.fgsTimeMs?.toString() ?: "", b.runningMs?.toString() ?: "",
             ).joinToString(","),
+        )
+        val procFile = hourly(pkg, "battery-process", "csv", now)
+        for (p in b.procs) {
+            csv(
+                procFile, "time,process,cpu_user_ms,cpu_sys_ms",
+                listOf(tsFmt.format(Date(now)), cell(p.process), p.userMs?.toString() ?: "", p.sysMs?.toString() ?: "").joinToString(","),
+            )
+        }
+        val alarmFile = hourly(pkg, "battery-alarm", "csv", now)
+        for (a in b.alarms) {
+            csv(
+                alarmFile, "time,alarm,times",
+                listOf(tsFmt.format(Date(now)), cell(a.name), a.times.toString()).joinToString(","),
+            )
+        }
+    }
+
+    /** 系统级耗电：全部 uid（含包名映射），每 5 分钟一轮。 */
+    fun writeSystemBattery(now: Long, rows: List<Parsers.SysPower>, uidToPkgs: Map<Int, List<String>>) {
+        val ts = tsFmt.format(Date(now))
+        val file = hourly("_system", "system-battery", "csv", now)
+        for (r in rows.sortedByDescending { it.mah }) {
+            val pkgs = r.uid?.let { uidToPkgs[it] }?.joinToString("|") ?: ""
+            csv(
+                file, "time,uid,uid_tag,packages,estimated_mah,fg_mah,bg_mah,fgs_mah,cached_mah",
+                listOf(
+                    ts, r.uid?.toString() ?: "", r.uidTag, cell(pkgs), r.mah.toString(),
+                    r.fg?.toString() ?: "", r.bg?.toString() ?: "", r.fgs?.toString() ?: "", r.cached?.toString() ?: "",
+                ).joinToString(","),
+            )
+        }
+    }
+
+    /** 系统级内存：全部进程 PSS（含包名），每 60 秒一轮。 */
+    fun writeSystemMemory(now: Long, rows: List<Parsers.SysMem>, ram: Parsers.Ram) {
+        val ts = tsFmt.format(Date(now))
+        val file = hourly("_system", "system-memory", "csv", now)
+        for (r in rows.sortedByDescending { it.pssKb }) {
+            // 进程名冒号前缀即包名；原生进程（无点号）包名留空
+            val pkg = r.process.substringBefore(':').takeIf { it.contains('.') } ?: ""
+            csv(
+                file, "time,pid,process,package,pss_kb",
+                listOf(ts, r.pid.toString(), cell(r.process), pkg, r.pssKb.toString()).joinToString(","),
+            )
+        }
+        csv(
+            hourly("_system", "system-ram", "csv", now),
+            "time,total_ram_kb,free_ram_kb,used_ram_kb,lost_ram_kb",
+            listOf(ts, ram.totalKb?.toString() ?: "", ram.freeKb?.toString() ?: "", ram.usedKb?.toString() ?: "", ram.lostKb?.toString() ?: "").joinToString(","),
         )
     }
 
-    fun writeBatteryRaw(pkg: String, now: Long, raw: String) {
-        val dir = File(pkgDir(pkg), "raw").apply { if (!exists()) mkdirs() }
+    /** batterystats 全量原始 dump：全局一份（含全部 uid 估算段与目标明细块）。 */
+    fun writeBatteryRaw(now: Long, raw: String) {
+        val dir = File(pkgDir("_system"), "raw").apply { if (!exists()) mkdirs() }
         try {
             File(dir, "battery-${rawFmt.format(Date(now))}.txt").writeText(raw)
         } catch (e: Exception) {
@@ -124,9 +191,30 @@ class MonitorStore(private val ctx: Context) {
         }
     }
 
+    /** logcat 上下文：目标进程全量（上限 50MB/小时），_system 仅崩溃证据（上限 2MB/小时）。 */
     fun writeContext(pkg: String, line: String) {
         if (line.isBlank()) return
-        append(hourly(pkg, "context", "log", System.currentTimeMillis()), line + "\n")
+        val file = hourly(pkg, "context", "log", System.currentTimeMillis())
+        val cap = if (pkg == "_system") SYSTEM_CTX_CAP else TARGET_CTX_CAP
+        synchronized(lock) {
+            val key = file.absolutePath
+            val size = ctxSizes[key] ?: file.length().also { ctxSizes[key] = it }
+            if (size >= cap) {
+                if (ctxCapped.add(key)) {
+                    try {
+                        file.appendText("== 本小时上下文已达上限 ${cap / 1024 / 1024}MB，后续行丢弃（防崩溃循环刷爆存储） ==\n")
+                    } catch (_: Exception) {
+                    }
+                }
+                return
+            }
+            try {
+                file.appendText(line + "\n")
+                ctxSizes[key] = size + line.length + 1
+            } catch (e: Exception) {
+                Logger.w("Store", "写上下文失败 ${file.name}: ${e.message}")
+            }
+        }
     }
 
     /** 删除文件名时间戳早于 48 小时的采集文件（应用运行时滚动清理，属产品需求）。 */
@@ -146,6 +234,10 @@ class MonitorStore(private val ctx: Context) {
                 if (ts < cutoff) f.delete()
             }
         } catch (_: Exception) {
+        }
+        synchronized(lock) {
+            ctxSizes.clear()
+            ctxCapped.clear()
         }
     }
 

@@ -33,6 +33,7 @@ class MonitorService : Service() {
         const val NOTIF = 2001
         const val SAMPLE_INTERVAL_MS = 30_000L
         const val BATTERY_INTERVAL_MS = 5L * 60_000
+        const val SYSTEM_MEM_INTERVAL_MS = 60_000L
 
         @Volatile var running = false
         @Volatile var connected = false
@@ -62,6 +63,7 @@ class MonitorService : Service() {
     private lateinit var store: MonitorStore
     private val cpuPrev = HashMap<Int, Pair<Long, Long>>() // pid → (ticks, wallMs)
     private var lastBatteryAt = 0L
+    private var lastSystemMemAt = 0L
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
     override fun onCreate() {
@@ -211,6 +213,18 @@ class MonitorService : Service() {
             }
         }
 
+        // 系统级内存：全部进程 PSS（含包名）+ 整机 RAM 汇总，每 60 秒
+        if (now - lastSystemMemAt >= SYSTEM_MEM_INTERVAL_MS) {
+            lastSystemMemAt = now
+            try {
+                val (rows, ram) = Parsers.parseSystemMeminfo(WirelessAdb.exec(k, "dumpsys meminfo"))
+                store.writeSystemMemory(now, rows, ram)
+            } catch (e: Exception) {
+                Logger.w("Monitor", "系统内存采集失败：${e.message}")
+            }
+        }
+
+        // 耗电：全量 batterystats 一次调用，同时产出系统级（全部 uid 含包名）与目标应用明细
         if (now - lastBatteryAt >= BATTERY_INTERVAL_MS) {
             lastBatteryAt = now
             val uids = try {
@@ -218,15 +232,18 @@ class MonitorService : Service() {
             } catch (_: Exception) {
                 emptyMap()
             }
-            for (pkg in selected) {
-                if (stopped.get()) return
-                try {
-                    val raw = WirelessAdb.exec(k, "dumpsys batterystats --charged $pkg")
-                    store.writeBatteryRaw(pkg, now, raw)
+            try {
+                val raw = WirelessAdb.exec(k, "dumpsys batterystats --charged")
+                store.writeBatteryRaw(now, raw)
+                val uidToPkgs = HashMap<Int, MutableList<String>>()
+                for ((pkg, uid) in uids) uidToPkgs.getOrPut(uid) { mutableListOf() }.add(pkg)
+                store.writeSystemBattery(now, Parsers.parseSystemPower(raw), uidToPkgs)
+                for (pkg in selected) {
+                    if (stopped.get()) return
                     store.writeBattery(pkg, now, uids[pkg], Parsers.parseBattery(raw, uids[pkg]))
-                } catch (e: Exception) {
-                    Logger.w("Monitor", "$pkg 耗电采集失败：${e.message}")
                 }
+            } catch (e: Exception) {
+                Logger.w("Monitor", "耗电采集失败：${e.message}")
             }
         }
 
@@ -239,7 +256,6 @@ class MonitorService : Service() {
 
     /** 常驻 logcat 流：按目标 pid 过滤 + 崩溃相关标签，写各包崩溃上下文。 */
     private fun logcatLoop() {
-        val crashTags = setOf("AndroidRuntime", "DEBUG", "libc", "crash_dump32", "crash_dump64")
         val pidRe = Regex("\\(\\s*(\\d+)\\)")
         val tombRe = Regex(">>>\\s+(\\S+)\\s+<<<")
         while (!stopped.get()) {
@@ -251,7 +267,8 @@ class MonitorService : Service() {
             var stream: AdbShellStream? = null
             val pending = StringBuilder()
             try {
-                stream = k.openShell("logcat -b main,crash -v time")
+                // -T 1：从当前时刻开始跟随，不回灌历史缓冲区（真机实测历史崩溃循环可灌入数十 MB）
+                stream = k.openShell("logcat -b main,crash -v time -T 1")
                 while (!stopped.get() && kadb === k) {
                     when (val p = stream.read()) {
                         is AdbShellPacket.StdOut -> {
@@ -260,7 +277,7 @@ class MonitorService : Service() {
                             while (nl >= 0) {
                                 val line = pending.substring(0, nl)
                                 pending.delete(0, nl + 1)
-                                routeContextLine(line, pidRe, tombRe, crashTags)
+                                routeContextLine(line, pidRe, tombRe)
                                 nl = pending.indexOf("\n")
                             }
                         }
@@ -278,7 +295,7 @@ class MonitorService : Service() {
         Logger.i("Monitor", "logcat 线程退出")
     }
 
-    private fun routeContextLine(line: String, pidRe: Regex, tombRe: Regex, crashTags: Set<String>) {
+    private fun routeContextLine(line: String, pidRe: Regex, tombRe: Regex) {
         if (line.isBlank()) return
         val pid = pidRe.find(line)?.groupValues?.get(1)?.toIntOrNull()
         val pkg = pid?.let { pidMap[it] }
@@ -286,9 +303,18 @@ class MonitorService : Service() {
             store.writeContext(pkg, line)
             return
         }
-        // tombstone 行带 >>> 包名 <<<；崩溃标签但 pid 不在目标集合的行写公共上下文
-        val tag = Regex("[VDIWEF]/([^(:]+)\\(").find(line)?.groupValues?.get(1)?.trim()
-        if (tag != null && tag in crashTags) {
+        // tombstone 行带 >>> 包名 <<<；非目标进程只保留真正的崩溃证据：
+        // E/F 级 AndroidRuntime、libc Fatal signal、DEBUG tombstone、crash_dump（真机实测其他应用崩溃循环会刷爆日志）
+        val m = Regex("([VDIWEF])/([^(:]+)\\(").find(line)
+        val level = m?.groupValues?.get(1)
+        val tag = m?.groupValues?.get(2)?.trim()
+        val crashEvidence = when {
+            tag == "AndroidRuntime" && (level == "E" || level == "F") -> true
+            tag == "libc" && line.contains("Fatal signal") -> true
+            tag == "DEBUG" || tag == "crash_dump32" || tag == "crash_dump64" -> true
+            else -> false
+        }
+        if (crashEvidence) {
             val tombPkg = tombRe.find(line)?.groupValues?.get(1)
             if (tombPkg != null && tombPkg in selected) {
                 store.writeContext(tombPkg, line)

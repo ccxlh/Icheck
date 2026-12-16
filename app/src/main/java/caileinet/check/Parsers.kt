@@ -4,8 +4,10 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * dumpsys / proc 输出解析器。按 AOSP 格式为主，关键字段容错；
- * 解析失败返回空值而不抛异常，原始输出另有 raw 落盘保底。
+ * dumpsys / proc 输出解析器。按 AOSP 格式为主、关键字段容错；
+ * 已按真机（ColorOS/Android 16）输出校准：估算耗电行为大写 "UID u0aXXX:"，
+ * CPU 总量取 "Total cpu time: u=... s=..."（首个 "CPU:" 行属于 *wakelock* 伪进程，不能用），
+ * 唤醒锁取 "TOTAL wake: ... full, ... blamed partial"。
  */
 object Parsers {
 
@@ -17,7 +19,18 @@ object Parsers {
     )
     data class Svc(val name: String, val process: String, val foreground: Boolean, val createTime: String, val running: Boolean)
     data class Exit(val ts: Long, val pid: Int, val process: String, val reason: String, val description: String, val raw: String)
-    data class Battery(val estimatedMah: Double?, val cpuUserMs: Long?, val cpuSysMs: Long?, val wakelockMs: Long?)
+    data class ProcCpu(val process: String, val userMs: Long?, val sysMs: Long?)
+    data class Alarm(val name: String, val times: Int)
+    data class Battery(
+        val estimatedMah: Double?, val fgMah: Double?, val bgMah: Double?, val fgsMah: Double?,
+        val cpuUserMs: Long?, val cpuSysMs: Long?,
+        val wakeFullMs: Long?, val wakePartialMs: Long?,
+        val cameraMs: Long?, val fgTimeMs: Long?, val fgsTimeMs: Long?, val runningMs: Long?,
+        val procs: List<ProcCpu>, val alarms: List<Alarm>,
+    )
+    data class SysPower(val uidTag: String, val uid: Int?, val mah: Double, val fg: Double?, val bg: Double?, val fgs: Double?, val cached: Double?)
+    data class SysMem(val pid: Int, val process: String, val pssKb: Long)
+    data class Ram(val totalKb: Long?, val freeKb: Long?, val usedKb: Long?, val lostKb: Long?)
 
     /** ps -A -o PID,ARGS：匹配主进程与 :子进程。 */
     fun parsePs(out: String, pkgs: Collection<String>): List<Proc> {
@@ -143,7 +156,8 @@ object Parsers {
             val ts = try { fmt.parse(tsStr)?.time ?: continue } catch (_: Exception) { continue }
             val pid = Regex("\\bpid=(\\d+)").find(b)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val process = Regex("process=(\\S+)").find(b)?.groupValues?.get(1) ?: ""
-            val reason = Regex("reason=\\d+ \\(([^)]+)\\)").find(b)?.groupValues?.get(1) ?: "UNKNOWN"
+            // 原因名可能含嵌套括号（如 APP CRASH(EXCEPTION)），贪婪匹配到 ") subreason=" 前
+            val reason = Regex("reason=\\d+ \\((.*)\\) subreason=").find(b)?.groupValues?.get(1) ?: "UNKNOWN"
             val desc = Regex("description=(.*)").find(b)?.groupValues?.get(1)?.trim() ?: ""
             result.add(Exit(ts, pid, process, reason, desc, b.trim()))
         }
@@ -160,36 +174,93 @@ object Parsers {
         return map
     }
 
-    /** dumpsys batterystats --charged <pkg>：按 uid 提取估算耗电与 CPU/wakelock 时长。 */
+    /** uid 标签（u0a366 / 1000 / u999a89）→ 数值 uid；isolated（u0iX）返回 null。 */
+    fun uidTagToNumber(tag: String): Int? {
+        tag.toIntOrNull()?.let { return it }
+        val m = Regex("u(\\d+)a(\\d+)").matchEntire(tag) ?: return null
+        val user = m.groupValues[1].toIntOrNull() ?: return null
+        val app = m.groupValues[2].toIntOrNull() ?: return null
+        return user * 100000 + 10000 + app
+    }
+
+    /** 估算耗电段的全部 UID 行（系统级耗电，含所有应用与系统 uid）。 */
+    fun parseSystemPower(out: String): List<SysPower> {
+        val result = mutableListOf<SysPower>()
+        val re = Regex("^\\s*UID (\\S+): ([0-9.]+)(.*)$", RegexOption.MULTILINE)
+        for (m in re.findAll(out)) {
+            val tag = m.groupValues[1]
+            val mah = m.groupValues[2].toDoubleOrNull() ?: continue
+            val rest = m.groupValues[3]
+            fun part(key: String): Double? =
+                Regex("$key: ([0-9.]+)").find(rest)?.groupValues?.get(1)?.toDoubleOrNull()
+            result.add(SysPower(tag, uidTagToNumber(tag), mah, part("fg"), part("bg"), part("fgs"), part("cached")))
+        }
+        return result
+    }
+
+    /** dumpsys batterystats --charged：目标 uid 的估算耗电 + 明细块。 */
     fun parseBattery(out: String, uid: Int?): Battery {
-        if (uid == null) return Battery(null, null, null, null)
+        val empty = Battery(null, null, null, null, null, null, null, null, null, null, null, null, emptyList(), emptyList())
+        if (uid == null) return empty
         val uTag = "u0a${uid - 10000}"
-        var mah: Double? = null
-        val estIdx = out.indexOf("Estimated power use (mAh)")
-        if (estIdx >= 0) {
-            val section = out.substring(estIdx, minOf(out.length, estIdx + 6000))
-            mah = Regex("Uid $uTag:\\s*([0-9.]+)").find(section)?.groupValues?.get(1)?.toDoubleOrNull()
-        }
-        var cpuUser: Long? = null
-        var cpuSys: Long? = null
-        var wake: Long? = null
+        // 估算行（真机为大写 UID）：UID u0a366: 67.1 fg: 33.3 (13h ...) bg: ... fgs: ...
+        val estLine = Regex("^\\s*UID $uTag: ([0-9.]+)(.*)$", RegexOption.MULTILINE).find(out)
+        val mah = estLine?.groupValues?.get(1)?.toDoubleOrNull()
+        val rest = estLine?.groupValues?.get(2) ?: ""
+        fun part(key: String): Double? =
+            Regex("$key: ([0-9.]+)").find(rest)?.groupValues?.get(1)?.toDoubleOrNull()
         // uid 明细块：从 "  u0aXXX:" 行到下一个同级 uid 行
-        val startRe = Regex("^\\s*$uTag:\\s*$", RegexOption.MULTILINE)
-        val start = startRe.find(out)
-        if (start != null) {
-            val from = start.range.last + 1
-            val next = Regex("^\\s*u0[ai]\\d+:", RegexOption.MULTILINE).find(out, from)
-            val block = out.substring(from, next?.range?.first ?: out.length)
-            val cpu = Regex("CPU:\\s*(.+?)\\s*usr\\s*\\+\\s*(.+?)\\s*krn").find(block)
-            if (cpu != null) {
-                cpuUser = parseDurMs(cpu.groupValues[1])
-                cpuSys = parseDurMs(cpu.groupValues[2])
-            }
-            val full = Regex("Total full wakelock time:\\s*(.+)").find(block)?.let { parseDurMs(it.groupValues[1]) }
-            val partial = Regex("Total partial wakelock time:\\s*(.+)").find(block)?.let { parseDurMs(it.groupValues[1]) }
-            wake = if (full == null && partial == null) null else (full ?: 0L) + (partial ?: 0L)
+        val start = Regex("^\\s*$uTag:\\s*$", RegexOption.MULTILINE).find(out) ?: return Battery(
+            mah, part("fg"), part("bg"), part("fgs"), null, null, null, null, null, null, null, null, emptyList(), emptyList(),
+        )
+        val from = start.range.last + 1
+        val next = Regex("^\\s*u\\d+[ai]\\d+:", RegexOption.MULTILINE).find(out, from)
+        val block = out.substring(from, next?.range?.first ?: out.length)
+        // CPU 总量（首个 "CPU:" 行属于 Proc *wakelock*，不能用）；时长含空格，需整段捕获
+        val cpu = Regex("Total cpu time:\\s*u=(.*?)\\s+s=([^\\n]*)").find(block)
+        val cpuUser = cpu?.let { parseDurMs(it.groupValues[1]) }
+        val cpuSys = cpu?.let { parseDurMs(it.groupValues[2].trim()) }
+        // TOTAL wake: 1h 15m 10s 754ms full, 3h 17m 25s 714ms blamed partial, ...
+        val wake = Regex("TOTAL wake:\\s*(.*?)\\s*full,\\s*(.*?)\\s*blamed partial").find(block)
+        val wakeFull = wake?.let { parseDurMs(it.groupValues[1]) }
+        val wakePartial = wake?.let { parseDurMs(it.groupValues[2]) }
+        val camera = Regex("Camera:\\s*(.+?)\\s*realtime").find(block)?.let { parseDurMs(it.groupValues[1]) }
+        val fgTime = Regex("Foreground for:\\s*(.+)").find(block)?.let { parseDurMs(it.groupValues[1].trim()) }
+        val fgsTime = Regex("Fg Service for:\\s*(.+)").find(block)?.let { parseDurMs(it.groupValues[1].trim()) }
+        val running = Regex("Total running:\\s*(.+)").find(block)?.let { parseDurMs(it.groupValues[1].trim()) }
+        // 分进程 CPU：Proc <name>: 换行 CPU: ... usr + ... krn（进程名本身含冒号，用非贪婪）
+        val procs = mutableListOf<ProcCpu>()
+        val procRe = Regex("Proc (.+?):\\s*\\n\\s*CPU:\\s*(.+?)\\s*usr\\s*\\+\\s*(.+?)\\s*krn")
+        for (m in procRe.findAll(block)) {
+            procs.add(ProcCpu(m.groupValues[1].trim(), parseDurMs(m.groupValues[2]), parseDurMs(m.groupValues[3])))
         }
-        return Battery(mah, cpuUser, cpuSys, wake)
+        // 唤醒闹钟次数
+        val alarms = mutableListOf<Alarm>()
+        Regex("Wakeup alarm \\*walarm\\*:([^:]+): (\\d+) times").findAll(block).forEach {
+            val n = it.groupValues[2].toIntOrNull() ?: return@forEach
+            alarms.add(Alarm(it.groupValues[1].trim(), n))
+        }
+        return Battery(mah, part("fg"), part("bg"), part("fgs"), cpuUser, cpuSys, wakeFull, wakePartial, camera, fgTime, fgsTime, running, procs, alarms)
+    }
+
+    /** dumpsys meminfo（全量）：Total PSS by process 段 → 各进程 PSS；另取 RAM 汇总。 */
+    fun parseSystemMeminfo(out: String): Pair<List<SysMem>, Ram> {
+        val result = mutableListOf<SysMem>()
+        val startIdx = out.indexOf("Total PSS by process:")
+        if (startIdx >= 0) {
+            val rowRe = Regex("^\\s*([\\d,]+)K:\\s+(\\S+)\\s+\\(pid\\s+(\\d+)")
+            for (line in out.substring(startIdx).lineSequence().drop(1)) {
+                if (line.isBlank()) break
+                if (line.contains("Total PSS by")) break
+                val m = rowRe.find(line) ?: continue
+                val pss = m.groupValues[1].replace(",", "").toLongOrNull() ?: continue
+                val pid = m.groupValues[3].toIntOrNull() ?: continue
+                result.add(SysMem(pid, m.groupValues[2], pss))
+            }
+        }
+        fun ram(key: String): Long? =
+            Regex("$key:\\s*([\\d,]+)K").find(out)?.groupValues?.get(1)?.replace(",", "")?.toLongOrNull()
+        return result to Ram(ram("Total RAM"), ram("Free RAM"), ram("Used RAM"), ram("Lost RAM"))
     }
 
     /** "1h 2m 3s 400ms" → 毫秒；无匹配返回 null。 */

@@ -14,8 +14,9 @@
 4. 应用退出事件（dumpsys activity exit-info）：崩溃、ANR、低内存查杀等原因增量记录。
 5. 崩溃上下文：常驻 logcat 流按目标 pid 过滤落盘（含 AndroidRuntime/DEBUG/libc 崩溃标签）。
 6. 数据滚动保留最近 48 小时，按小时分文件；「导出日志」打包 zip 经系统分享。
-7. 监控跑在独立前台服务（specialUse）+ 电池优化白名单引导，目标应用崩溃/被杀不影响监控。
-8. 断连自动重连（mDNS 重发现端口）；无线调试开关被关（重启手机/ROM 省电）时通知提示重开，重开后自动恢复，配对凭据不丢。
+7. 系统级监控（vc3）：全部应用/系统 uid 耗电（system-battery.csv，含包名映射，每 5 分钟）；全部进程内存 PSS（system-memory.csv，含包名，每 60 秒）+ 整机 RAM 汇总（system-ram.csv）。
+8. 监控跑在独立前台服务（specialUse）+ 电池优化白名单引导，目标应用崩溃/被杀不影响监控。
+9. 断连自动重连（mDNS 重发现端口）；无线调试开关被关（重启手机/ROM 省电）时通知提示重开，重开后自动恢复，配对凭据不丢。
 
 ## 首次使用
 
@@ -32,14 +33,24 @@
 
 ## 数据位置
 
-`/storage/emulated/0/Android/data/caileinet.check/files/monitor/<目标包名>/`
+`/storage/emulated/0/Android/data/caileinet.check/files/monitor/`
+
+目标应用目录 `<目标包名>/`：
 
 - `metrics-YYYYMMDD-HH.csv`：time,pid,process,oom_adj,state,cpu_percent,uptime_s,pss_total_kb,java_heap_kb,native_heap_kb,code_kb,stack_kb,graphics_kb,private_other_kb,system_kb
 - `services-YYYYMMDD-HH.csv`：服务快照；`events-*.log`：服务启停差分
-- `battery-YYYYMMDD-HH.csv`：time,uid,estimated_mah,cpu_user_ms,cpu_sys_ms,wakelock_ms；`raw/battery-*.txt`：原始 dump
-- `exits-*.log`：退出事件原始块；`context-*.log`：目标进程 logcat 崩溃上下文
+- `battery-YYYYMMDD-HH.csv`：time,package,uid,estimated_mah,fg_mah,bg_mah,fgs_mah,cpu_user_ms,cpu_sys_ms,wakelock_full_ms,wakelock_partial_ms,camera_ms,fg_time_ms,fgs_time_ms,total_running_ms
+- `battery-process-*.csv`：分进程 CPU（含 :子进程与 *wakelock* 伪进程）；`battery-alarm-*.csv`：唤醒闹钟次数
+- `exits-*.log`：退出事件原始块；`context-*.log`：目标进程全量 logcat（单小时上限 50MB）
 
-CPU 百分比相对单核（USER_HZ=100 差分）；mAh 为系统功耗模型估算值，适合时段/版本间相对比较。
+系统级目录 `_system/`：
+
+- `system-battery-*.csv`：time,uid,uid_tag,packages,estimated_mah,fg_mah,bg_mah,fgs_mah,cached_mah（全部 uid 按耗电降序，packages 为共享该 uid 的包名，| 分隔）
+- `system-memory-*.csv`：time,pid,process,package,pss_kb（全部进程按 PSS 降序）；`system-ram-*.csv`：整机 RAM 汇总
+- `raw/battery-*.txt`：batterystats 全量原始 dump（每 5 分钟一份，全局共用）
+- `context-*.log`：非目标进程崩溃证据（仅 E/F 级 AndroidRuntime、libc Fatal signal、tombstone；单小时上限 2MB）
+
+CPU 百分比相对单核（USER_HZ=100 差分）；mAh 为系统功耗模型估算值（自上次满电累计），适合时段/版本间相对比较。耗电解析已按真机校准：大写 "UID u0aXXX:" 估算行、"Total cpu time" 总量（首个 CPU: 行属 *wakelock* 伪进程）、"TOTAL wake" 唤醒锁。logcat 以 -T 1 从当前时刻跟随，不回灌历史缓冲区。
 
 ## 构建（本机）
 
@@ -60,9 +71,10 @@ CPU 百分比相对单核（USER_HZ=100 差分）；mAh 为系统功耗模型估
 ## 版本规则
 
 - versionName 未经用户明确指示不得提升（当前 1.0.0）。
-- versionCode 随修复自动递增（当前 2）。
+- versionCode 随修复自动递增（当前 3）。
 
 ## 状态
 
 - vc1：首个可安装版本，构建与签名校验通过。
-- vc2：启动自动引导（通知→电池优化→应用列表静默校验→无线调试合并配对引导）；开发者选项与配对按钮合并；配对成功自动返回应用并气泡提示。构建与签名校验通过；真机验证待设备连接（引导顺序、配对、自动返回、采集一致性、目标被杀后监控存活、断连恢复）。
+- vc2：启动自动引导（通知→电池优化→应用列表静默校验→无线调试合并配对引导）；开发者选项与配对按钮合并；配对成功自动返回应用并气泡提示。已真机运行验证：配对、采集、断连自动重连、退出事件记录均正常（12-15~12-16 日志）。
+- vc3：依据首份真机日志（12-15~12-16，目标 com.bjbyhd.voiceback）修复与增强——battery.csv 增加包名与前后台 mAh/唤醒锁/相机/分进程 CPU/唤醒闹钟；修复估算 mAh 恒空（UID 大小写）、CPU 误取 *wakelock* 伪进程行、wakelock 恒空、退出原因嵌套括号截断；新增系统级全部应用耗电（含包名）与全部进程内存（含包名）+RAM 汇总；logcat -T 1 不回灌历史、_system 上下文仅崩溃证据并限 2MB/小时（真机曾一小时灌入 23MB 其他应用崩溃循环）。解析正则已用真机原始 dump 验证。
